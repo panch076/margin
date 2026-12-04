@@ -17,6 +17,7 @@ public sealed class Bank
 
 public sealed record DownloadProgress(string Stage, int Done, int Total, int Failed);
 public sealed record DownloadSummary(int Added, int Failed, int Total);
+public sealed record ImportSummary(int Added, int AlreadyHere, int Skipped);
 
 /// The local copy of the question bank. Raw responses are kept in bank.jsonl (one question per line),
 /// so the download can resume where it stopped and parsing can improve without downloading again.
@@ -201,6 +202,7 @@ public static class BankStore
         var throttle = new Throttle();
         var writeLock = new SemaphoreSlim(1, 1);
         // Lines are buffered and flushed every so often. Anything lost in a crash is simply fetched again next time.
+        EnsureTrailingNewline();
         await using var writer = new StreamWriter(new FileStream(BankPath, FileMode.Append, FileAccess.Write, FileShare.Read), new UTF8Encoding(false), 1 << 16);
         var unflushed = 0;
 
@@ -272,6 +274,125 @@ public static class BankStore
     }
 
     private static string? NonEmpty(string? s) => string.IsNullOrWhiteSpace(s) ? null : s;
+
+    // ---- moving the bank between your own computers ----
+
+    public const string ExportExtension = ".marginbank";
+
+    /// The id of a stored question line, or null if the line is not one.
+    private static string? LineId(string raw)
+    {
+        try
+        {
+            if (JsonNode.Parse(raw) is not JsonObject o || o["stub"] is not JsonObject stub) return null;
+            if (o["detail"] is not (JsonObject or JsonArray)) return null;
+            return stub["questionId"] is JsonValue v && v.TryGetValue<string>(out var id) && id.Length > 0 ? id : null;
+        }
+        catch (JsonException) { return null; }
+    }
+
+    /// A download cut short by a crash can leave half a line at the end. Start the next write on a fresh line.
+    private static void EnsureTrailingNewline()
+    {
+        if (!File.Exists(BankPath)) return;
+        using var f = new FileStream(BankPath, FileMode.Open, FileAccess.ReadWrite, FileShare.Read);
+        if (f.Length == 0) return;
+        f.Seek(-1, SeekOrigin.End);
+        if (f.ReadByte() != '\n') f.WriteByte((byte)'\n');
+    }
+
+    /// Writes every stored question, plus the practice-test list, to one file. Returns how many questions it holds.
+    /// The file is a header line followed by the same one-question-per-line format the app stores.
+    public static int Export(string path)
+    {
+        if (!File.Exists(BankPath)) throw new InvalidOperationException("There are no downloaded questions to export yet.");
+        if (Path.GetFullPath(path) == Path.GetFullPath(BankPath)) throw new InvalidOperationException("Choose a different place to save the export.");
+
+        JsonNode? lookup = null;
+        try { if (File.Exists(LookupPath)) lookup = JsonNode.Parse(File.ReadAllText(LookupPath)); } catch (JsonException) { }
+
+        var tmp = path + ".tmp";
+        var ids = new HashSet<string>();
+        try
+        {
+            // The count is only known at the end, so the questions are written first and the header after.
+            using (var body = new StreamWriter(tmp + ".body", false, new UTF8Encoding(false)))
+            {
+                foreach (var raw in File.ReadLines(BankPath, Encoding.UTF8))
+                {
+                    var id = LineId(raw);
+                    if (id is not null && ids.Add(id)) body.WriteLine(raw.Trim());
+                }
+            }
+            if (ids.Count == 0) throw new InvalidOperationException("There are no downloaded questions to export yet.");
+            var header = new JsonObject
+            {
+                ["marginBank"] = 1,
+                ["exported"] = DateTime.UtcNow.ToString("o"),
+                ["count"] = ids.Count,
+                ["lookup"] = lookup,
+            };
+            using (var output = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                var head = new UTF8Encoding(false).GetBytes(header.ToJsonString() + "\n");
+                output.Write(head);
+                using var input = File.OpenRead(tmp + ".body");
+                input.CopyTo(output);
+            }
+            File.Move(tmp, path, overwrite: true);
+        }
+        finally
+        {
+            try { File.Delete(tmp + ".body"); File.Delete(tmp); } catch (IOException) { }
+        }
+        return ids.Count;
+    }
+
+    /// Adds the questions in an exported file (or a raw bank.jsonl) to the local bank.
+    /// Questions already stored are left alone, so importing the same file twice is harmless.
+    public static ImportSummary Import(string path)
+    {
+        if (Path.GetFullPath(path) == Path.GetFullPath(BankPath)) throw new InvalidOperationException("That is the bank this app is already using.");
+        Directory.CreateDirectory(DataDir);
+        var have = StoredIds();
+        int added = 0, already = 0, skipped = 0;
+        string? lookup = null;
+        var fresh = new List<string>();
+
+        var first = true;
+        foreach (var raw in File.ReadLines(path, Encoding.UTF8))
+        {
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            if (first)
+            {
+                first = false;
+                try
+                {
+                    if (JsonNode.Parse(raw) is JsonObject head && head.ContainsKey("marginBank"))
+                    {
+                        if (head["lookup"] is JsonObject l) lookup = l.ToJsonString();
+                        continue;
+                    }
+                }
+                catch (JsonException) { }
+            }
+            var id = LineId(raw);
+            if (id is null) { skipped++; continue; }
+            if (!have.Add(id)) { already++; continue; }
+            fresh.Add(raw.Trim());
+            added++;
+        }
+        if (added == 0 && already == 0) throw new InvalidDataException("That file does not contain Margin questions.");
+
+        if (fresh.Count > 0)
+        {
+            EnsureTrailingNewline();
+            using var writer = new StreamWriter(new FileStream(BankPath, FileMode.Append, FileAccess.Write, FileShare.Read), new UTF8Encoding(false), 1 << 16);
+            foreach (var line in fresh) writer.WriteLine(line);
+        }
+        if (lookup is not null) File.WriteAllText(LookupPath, lookup);
+        return new ImportSummary(added, already, skipped);
+    }
 
     public static void DeleteLocalCopy()
     {

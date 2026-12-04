@@ -16,7 +16,7 @@ public struct UpdateInfo: Sendable, Equatable {
 public enum Updater {
     public static let repo = "panch076/margin"
     /// This build's version. Keep in step with the Windows project file when releasing.
-    public static let currentVersion = "1.0.0"
+    public static let currentVersion = "1.0.1"
 
     public static var latestURL: String { "https://api.github.com/repos/\(repo)/releases/latest" }
     public static var releasesPage: URL { URL(string: "https://github.com/\(repo)/releases")! }

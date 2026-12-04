@@ -32,6 +32,16 @@ public struct DownloadSummary: Sendable {
     public var total: Int
 }
 
+public struct ImportSummary: Sendable, Equatable {
+    public var added: Int
+    public var alreadyHere: Int
+    public var skipped: Int
+
+    public init(added: Int, alreadyHere: Int, skipped: Int) {
+        self.added = added; self.alreadyHere = alreadyHere; self.skipped = skipped
+    }
+}
+
 public struct BankError: LocalizedError {
     public var message: String
     public var errorDescription: String? { message }
@@ -262,6 +272,7 @@ public enum BankStore {
         if total == 0 { return DownloadSummary(added: 0, failed: 0, total: stubs.count) }
 
         if !FileManager.default.fileExists(atPath: bankURL.path) { FileManager.default.createFile(atPath: bankURL.path, contents: nil) }
+        ensureTrailingNewline()
         let handle = try FileHandle(forWritingTo: bankURL)
         defer { try? handle.close() }
         try handle.seekToEnd()
@@ -293,6 +304,107 @@ public enum BankStore {
             }
         }
         return DownloadSummary(added: total - failed, failed: failed, total: stubs.count)
+    }
+
+    // ---- moving the bank between your own computers ----
+
+    public static let exportExtension = "marginbank"
+
+    /// The id of a stored question line, or nil if the line is not one.
+    private static func lineId<S: StringProtocol>(_ raw: S) -> String? {
+        guard let data = String(raw).data(using: .utf8),
+              let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let stub = o["stub"] as? [String: Any],
+              o["detail"] is [String: Any] || o["detail"] is [Any],
+              let id = stub["questionId"] as? String, !id.isEmpty else { return nil }
+        return id
+    }
+
+    /// A download cut short by a crash can leave half a line at the end. Start the next write on a fresh line.
+    private static func ensureTrailingNewline() {
+        guard let handle = try? FileHandle(forUpdating: bankURL) else { return }
+        defer { try? handle.close() }
+        guard let size = try? handle.seekToEnd(), size > 0 else { return }
+        try? handle.seek(toOffset: size - 1)
+        if let last = try? handle.read(upToCount: 1), last != Data([0x0A]) {
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: Data([0x0A]))
+        }
+    }
+
+    /// Writes every stored question, plus the practice-test list, to one file. Returns how many questions it holds.
+    /// The file is a header line followed by the same one-question-per-line format the app stores.
+    public static func exportBank(to url: URL) throws -> Int {
+        guard let text = try? String(contentsOf: bankURL, encoding: .utf8) else {
+            throw BankError(message: "There are no downloaded questions to export yet.")
+        }
+        if url.standardizedFileURL.path == bankURL.standardizedFileURL.path {
+            throw BankError(message: "Choose a different place to save the export.")
+        }
+        var ids = Set<String>()
+        var lines: [Substring] = []
+        for raw in text.split(separator: "\n", omittingEmptySubsequences: true) {
+            if let id = lineId(raw), ids.insert(id).inserted { lines.append(raw) }
+        }
+        if lines.isEmpty { throw BankError(message: "There are no downloaded questions to export yet.") }
+
+        var header: [String: Any] = ["marginBank": 1, "exported": ISO8601DateFormatter().string(from: Date()), "count": lines.count]
+        if let data = try? Data(contentsOf: lookupURL), let lookup = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            header["lookup"] = lookup
+        }
+        var out = try JSONSerialization.data(withJSONObject: header)
+        out.append(0x0A)
+        for line in lines {
+            out.append(contentsOf: line.utf8)
+            out.append(0x0A)
+        }
+        try out.write(to: url, options: .atomic)
+        return lines.count
+    }
+
+    /// Adds the questions in an exported file (or a raw bank.jsonl) to the local bank.
+    /// Questions already stored are left alone, so importing the same file twice is harmless.
+    public static func importBank(from url: URL) throws -> ImportSummary {
+        if url.standardizedFileURL.path == bankURL.standardizedFileURL.path {
+            throw BankError(message: "That is the bank this app is already using.")
+        }
+        guard let data = try? Data(contentsOf: url) else { throw BankError(message: "That file could not be opened.") }
+        guard let text = String(data: data, encoding: .utf8) else { throw BankError(message: "That file does not contain Margin questions.") }
+        try FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
+
+        var have = storedIds()
+        var summary = ImportSummary(added: 0, alreadyHere: 0, skipped: 0)
+        var lookup: Data?
+        var fresh = Data()
+        var first = true
+        for raw in text.split(separator: "\n", omittingEmptySubsequences: true) {
+            if raw.allSatisfy({ $0.isWhitespace }) { continue }
+            if first {
+                first = false
+                if let lineData = String(raw).data(using: .utf8),
+                   let head = (try? JSONSerialization.jsonObject(with: lineData)) as? [String: Any], head["marginBank"] != nil {
+                    if let l = head["lookup"] as? [String: Any] { lookup = try? JSONSerialization.data(withJSONObject: l) }
+                    continue
+                }
+            }
+            guard let id = lineId(raw) else { summary.skipped += 1; continue }
+            if !have.insert(id).inserted { summary.alreadyHere += 1; continue }
+            fresh.append(contentsOf: raw.utf8)
+            fresh.append(0x0A)
+            summary.added += 1
+        }
+        if summary.added == 0 && summary.alreadyHere == 0 { throw BankError(message: "That file does not contain Margin questions.") }
+
+        if !fresh.isEmpty {
+            if !FileManager.default.fileExists(atPath: bankURL.path) { FileManager.default.createFile(atPath: bankURL.path, contents: nil) }
+            ensureTrailingNewline()
+            let handle = try FileHandle(forWritingTo: bankURL)
+            defer { try? handle.close() }
+            try handle.seekToEnd()
+            try handle.write(contentsOf: fresh)
+        }
+        if let lookup { try? lookup.write(to: lookupURL, options: .atomic) }
+        return summary
     }
 
     public static func deleteLocalCopy() {

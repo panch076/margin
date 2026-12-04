@@ -26,6 +26,10 @@
                     <StackPanel Orientation="Horizontal">
                         <Button x:Name="DownloadButton" Style="{DynamicResource AccentButtonStyle}" Click="Download_Click" Padding="16,7" />
                         <Button x:Name="CancelButton" Content="Stop" Margin="10,0,0,0" Padding="16,7" Visibility="Collapsed" Click="Cancel_Click" />
+                        <Button x:Name="ImportButton" Content="Import…" Margin="10,0,0,0" Padding="16,7" Click="Import_Click"
+                                ToolTip="Add questions from a file exported on another of your computers" />
+                        <Button x:Name="ExportButton" Content="Export…" Margin="10,0,0,0" Padding="16,7" Click="Export_Click"
+                                ToolTip="Save the downloaded questions to one file, to move them to another of your computers" />
                     </StackPanel>
                     <ProgressBar x:Name="Progress" Height="6" Margin="0,16,0,6" Visibility="Collapsed" Minimum="0" Maximum="1" />
                     <TextBlock x:Name="ProgressText" Style="{StaticResource Muted}" FontSize="12.5" Visibility="Collapsed" />

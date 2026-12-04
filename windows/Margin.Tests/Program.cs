@@ -251,6 +251,50 @@ var big = Synthetic(60, 1);
     Directory.Delete(folder, true);
 }
 
+// ---------- export and import ----------
+{
+    var a = Path.Combine(Path.GetTempPath(), "margin-xa-" + Guid.NewGuid().ToString("N"));
+    var b = Path.Combine(Path.GetTempPath(), "margin-xb-" + Guid.NewGuid().ToString("N"));
+    var file = Path.Combine(Path.GetTempPath(), "margin-x-" + Guid.NewGuid().ToString("N") + BankStore.ExportExtension);
+
+    BankStore.DataDir = a;
+    var heal = new FakeBank { Heal = true };
+    await BankStore.DownloadAsync(null, CancellationToken.None, heal);
+    var original = BankStore.Load();
+    var count = BankStore.Export(file);
+    Check(count == 6 && File.Exists(file) && File.ReadLines(file).Count() == 7 && File.ReadLines(file).First().Contains("\"marginBank\":1"), "export writes a header and every question");
+
+    BankStore.DataDir = b;                       // a second computer with nothing on it
+    Check(BankStore.Load().IsEmpty, "second computer starts empty");
+    var into = BankStore.Import(file);
+    var copy = BankStore.Load();
+    Check(into.Added == 6 && into.AlreadyHere == 0 && into.Skipped == 0 && copy.Questions.Count == 6, $"import brings everything across: {into}");
+    Check(copy.ById["r1"].Live && !copy.ById["r2"].Live && copy.ById["m2"].IsSpr && copy.ById["old1"].Correct[0] == "C"
+          && copy.ById["r1"].Stem == original.ById["r1"].Stem, "imported questions, answers and practice-test flags match");
+    var again = BankStore.Import(file);
+    Check(again.Added == 0 && again.AlreadyHere == 6 && BankStore.Load().Questions.Count == 6, "importing twice changes nothing");
+
+    // A partly downloaded bank is topped up, and a raw bank.jsonl with junk in it is accepted too.
+    BankStore.DataDir = Path.Combine(b, "partial");
+    Directory.CreateDirectory(BankStore.DataDir);
+    var rawLines = File.ReadAllLines(Path.Combine(a, "bank.jsonl"));
+    File.WriteAllText(BankStore.BankPath, rawLines[0] + "\n" + rawLines[1] + "\n{\"test\":1,\"stub\":{\"questionId\":\"cut");   // ends mid-line
+    var plain = Path.Combine(b, "plain.jsonl");
+    File.WriteAllLines(plain, rawLines.Concat(new[] { "not json", "{\"stub\":{}}", "" }));
+    var topUp = BankStore.Import(plain);
+    Check(topUp.Added == 4 && topUp.AlreadyHere == 2 && topUp.Skipped == 2 && BankStore.Load().Questions.Count == 6, $"top-up of a partial bank: {topUp}");
+
+    bool Throws(Action act) { try { act(); return false; } catch (Exception e) when (e is InvalidDataException or InvalidOperationException) { return true; } }
+    var junk = Path.Combine(b, "junk.txt");
+    File.WriteAllText(junk, "hello\nworld\n");
+    Check(Throws(() => BankStore.Import(junk)) && BankStore.Load().Questions.Count == 6, "a file that is not a bank is refused and changes nothing");
+    Check(Throws(() => BankStore.Import(BankStore.BankPath)) && Throws(() => BankStore.Export(BankStore.BankPath)), "the live bank file itself is refused");
+    BankStore.DataDir = Path.Combine(b, "empty");
+    Check(Throws(() => BankStore.Export(Path.Combine(b, "none.marginbank"))) && !File.Exists(Path.Combine(b, "none.marginbank")), "nothing to export is reported, no file left behind");
+
+    Directory.Delete(a, true); Directory.Delete(b, true); File.Delete(file);
+}
+
 Console.WriteLine($"{pass} passed, {fail} failed");
 return fail == 0 ? 0 : 1;
 

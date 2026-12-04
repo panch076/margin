@@ -27,6 +27,13 @@ Open **Home** and choose **Download Question Bank**. About 3,800 questions are f
 stored locally; after that everything except the graphing calculator works offline. The download can be stopped
 and resumed, and running it again later only fetches questions you don't have yet.
 
+### Moving the question bank to another computer
+
+If one of your computers already has the questions, you don't need to download them again on the next one.
+On Home, **Export…** saves everything to a single `.marginbank` file. Copy that file across and choose
+**Import…** there. Importing only adds what is missing, so it also tops up a download that stopped partway.
+The file holds College Board's questions, so keep it to your own computers.
+
 ## Windows
 
 Download `Margin-Setup-<version>.exe` from [Releases](https://github.com/panch076/margin/releases) and run it.

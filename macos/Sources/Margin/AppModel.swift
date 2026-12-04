@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import MarginCore
 
 enum SidebarPage: String, CaseIterable, Identifiable, Hashable {
@@ -132,6 +133,61 @@ final class AppModel {
 
     func cancelDownload() {
         downloadTask?.cancel()
+    }
+
+    // MARK: moving the bank between your own computers
+
+    var movingBank = false
+
+    func exportBank() {
+        guard !downloading, !movingBank else { return }
+        let panel = NSSavePanel()
+        panel.title = "Export Question Bank"
+        panel.nameFieldStringValue = "Margin question bank." + BankStore.exportExtension
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        movingBank = true
+        downloadMessage = "Exporting…"
+        Task {
+            do {
+                let count = try await Task.detached(priority: .userInitiated) { try BankStore.exportBank(to: url) }.value
+                self.downloadMessage = "Exported \(count.formatted()) questions to \(url.lastPathComponent). Use Import in Margin on your other computer to load it."
+            } catch {
+                self.downloadMessage = "Export failed: \(error.localizedDescription)"
+            }
+            self.movingBank = false
+        }
+    }
+
+    func importBank() {
+        guard !downloading, !movingBank else { return }
+        let panel = NSOpenPanel()
+        panel.title = "Import Question Bank"
+        panel.message = "Choose a file exported from Margin on another of your computers."
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        movingBank = true
+        downloadMessage = "Importing…"
+        Task {
+            var message: String
+            do {
+                let result = try await Task.detached(priority: .userInitiated) { try BankStore.importBank(from: url) }.value
+                await self.reloadBank()
+                if result.added == 0 {
+                    message = "Nothing new: all \(result.alreadyHere.formatted()) questions in that file are already here."
+                } else {
+                    message = "Imported \(result.added.formatted()) questions."
+                    if result.alreadyHere > 0 { message += " \(result.alreadyHere.formatted()) were already here." }
+                }
+                if result.skipped > 0 { message += " \(result.skipped.formatted()) lines could not be read and were skipped." }
+            } catch {
+                message = "Import failed: \(error.localizedDescription)"
+            }
+            self.downloadMessage = message
+            self.movingBank = false
+        }
     }
 
     // MARK: sessions

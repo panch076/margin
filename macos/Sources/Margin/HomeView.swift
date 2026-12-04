@@ -84,10 +84,19 @@ struct HomeView: View {
             HStack(spacing: 10) {
                 Button(model.bank.isEmpty ? "Download Question Bank" : "Check for New Questions") { model.startDownload() }
                     .buttonStyle(.glassProminent)
-                    .disabled(model.downloading || model.loading)
+                    .disabled(model.downloading || model.loading || model.movingBank)
                 if model.downloading {
                     Button("Stop") { model.cancelDownload() }
                         .buttonStyle(.glass)
+                } else {
+                    Button("Import…") { model.importBank() }
+                        .buttonStyle(.glass)
+                        .disabled(model.loading || model.movingBank)
+                        .help("Add questions from a file exported on another of your computers")
+                    Button("Export…") { model.exportBank() }
+                        .buttonStyle(.glass)
+                        .disabled(model.loading || model.movingBank || model.bank.isEmpty)
+                        .help("Save the downloaded questions to one file, to move them to another of your computers")
                 }
             }
             .controlSize(.large)

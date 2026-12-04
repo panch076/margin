@@ -1,6 +1,8 @@
+using System.IO;
 using System.Windows;
 using System.Windows.Controls;
 using Margin.Core;
+using Microsoft.Win32;
 
 namespace MarginApp;
 
@@ -62,8 +64,10 @@ public partial class HomePage : UserControl
                                (bank.Updated is { } u ? $" Last updated {u:MMM d, yyyy}." : "");
             DownloadButton.Content = "Check for new questions";
         }
-        var busy = _cts is not null;
+        var busy = _cts is not null || _moving;
         DownloadButton.IsEnabled = !busy;
+        ImportButton.IsEnabled = !busy;
+        ExportButton.IsEnabled = !busy && !bank.IsEmpty;
         CancelButton.Visibility = busy ? Visibility.Visible : Visibility.Collapsed;
 
         var missed = _main.MissedIds().Count(id => bank.ById.ContainsKey(id));
@@ -115,6 +119,68 @@ public partial class HomePage : UserControl
     }
 
     private void Cancel_Click(object sender, RoutedEventArgs e) => _cts?.Cancel();
+
+    // ---- moving the bank between your own computers ----
+
+    private bool _moving;
+
+    private void ShowBankMessage(string text)
+    {
+        Progress.Visibility = Visibility.Collapsed;
+        ProgressText.Visibility = Visibility.Visible;
+        ProgressText.Text = text;
+    }
+
+    private async void Export_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new SaveFileDialog
+        {
+            Title = "Export question bank",
+            FileName = "Margin question bank",
+            DefaultExt = BankStore.ExportExtension,
+            AddExtension = true,
+            Filter = "Margin question bank (*.marginbank)|*.marginbank",
+        };
+        if (dialog.ShowDialog(Window.GetWindow(this)) != true) return;
+        var path = dialog.FileName;
+        _moving = true; RefreshText();
+        ShowBankMessage("Exporting…");
+        string message;
+        try
+        {
+            var count = await Task.Run(() => BankStore.Export(path));
+            message = $"Exported {count:N0} questions to {Path.GetFileName(path)}. Use Import in Margin on your other computer to load it.";
+        }
+        catch (Exception ex) { message = "Export failed: " + ex.Message; }
+        _moving = false; RefreshText();
+        ShowBankMessage(message);
+    }
+
+    private async void Import_Click(object sender, RoutedEventArgs e)
+    {
+        var dialog = new OpenFileDialog
+        {
+            Title = "Import question bank",
+            Filter = "Margin question bank (*.marginbank;*.jsonl)|*.marginbank;*.jsonl|All files (*.*)|*.*",
+        };
+        if (dialog.ShowDialog(Window.GetWindow(this)) != true) return;
+        var path = dialog.FileName;
+        _moving = true; RefreshText();
+        ShowBankMessage("Importing…");
+        string message;
+        try
+        {
+            var result = await Task.Run(() => BankStore.Import(path));
+            await _main.ReloadBankAsync();
+            message = result.Added == 0
+                ? $"Nothing new: all {result.AlreadyHere:N0} questions in that file are already here."
+                : $"Imported {result.Added:N0} questions." + (result.AlreadyHere > 0 ? $" {result.AlreadyHere:N0} were already here." : "");
+            if (result.Skipped > 0) message += $" {result.Skipped:N0} lines could not be read and were skipped.";
+        }
+        catch (Exception ex) { message = "Import failed: " + ex.Message; }
+        _moving = false; RefreshText();
+        ShowBankMessage(message);
+    }
     private void OpenBank_Click(object sender, RoutedEventArgs e) => _main.Navigate("bank");
     private void OpenTest_Click(object sender, RoutedEventArgs e) => _main.Navigate("test");
 

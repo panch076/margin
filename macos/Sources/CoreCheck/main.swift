@@ -298,5 +298,55 @@ do {
     check(Updater.parseVersion(Updater.currentVersion) != nil, "this build's own version parses")
 }
 
+// ---------- export and import ----------
+do {
+    let tmp = URL(fileURLWithPath: NSTemporaryDirectory())
+    let a = tmp.appendingPathComponent("margin-xa-\(UUID().uuidString)")
+    let b = tmp.appendingPathComponent("margin-xb-\(UUID().uuidString)")
+    let file = tmp.appendingPathComponent("margin-x-\(UUID().uuidString).\(BankStore.exportExtension)")
+    func lineCount(_ url: URL) -> Int { ((try? String(contentsOf: url, encoding: .utf8)) ?? "").split(separator: "\n").count }
+    func throwsError(_ body: () throws -> Void) -> Bool { do { try body(); return false } catch { return true } }
+
+    BankStore.dataDir = a
+    let healed = Fake(); healed.heal = true
+    _ = try await BankStore.download(transport: { healed.respond($0) })
+    let original = BankStore.load()
+    let count = try BankStore.exportBank(to: file)
+    let head = ((try? String(contentsOf: file, encoding: .utf8)) ?? "").split(separator: "\n").first.map(String.init) ?? ""
+    check(count == 6 && lineCount(file) == 7 && head.contains("\"marginBank\":1"), "export writes a header and every question")
+
+    BankStore.dataDir = b                        // a second computer with nothing on it
+    check(BankStore.load().isEmpty, "second computer starts empty")
+    let into = try BankStore.importBank(from: file)
+    let copy = BankStore.load()
+    check(into == ImportSummary(added: 6, alreadyHere: 0, skipped: 0) && copy.questions.count == 6, "import brings everything across: \(into)")
+    check(copy.byId["r1"]?.live == true && copy.byId["r2"]?.live == false && copy.byId["m2"]?.isSpr == true && copy.byId["old1"]?.correct == ["C"]
+          && copy.byId["r1"]?.stem == original.byId["r1"]?.stem, "imported questions, answers and practice-test flags match")
+    let again = try BankStore.importBank(from: file)
+    check(again == ImportSummary(added: 0, alreadyHere: 6, skipped: 0) && BankStore.load().questions.count == 6, "importing twice changes nothing")
+
+    // A partly downloaded bank is topped up, and a raw bank.jsonl with junk in it is accepted too.
+    let rawLines = ((try? String(contentsOf: a.appendingPathComponent("bank.jsonl"), encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+    BankStore.dataDir = b.appendingPathComponent("partial")
+    try FileManager.default.createDirectory(at: BankStore.dataDir, withIntermediateDirectories: true)
+    try Data((rawLines[0] + "\n" + rawLines[1] + "\n{\"test\":1,\"stub\":{\"questionId\":\"cut").utf8).write(to: BankStore.bankURL)   // ends mid-line
+    let plain = b.appendingPathComponent("plain.jsonl")
+    try Data((rawLines + ["not json", "{\"stub\":{}}", ""]).joined(separator: "\n").utf8).write(to: plain)
+    let topUp = try BankStore.importBank(from: plain)
+    check(topUp == ImportSummary(added: 4, alreadyHere: 2, skipped: 2) && BankStore.load().questions.count == 6, "top-up of a partial bank: \(topUp)")
+
+    let junk = b.appendingPathComponent("junk.txt")
+    try Data("hello\nworld\n".utf8).write(to: junk)
+    check(throwsError { _ = try BankStore.importBank(from: junk) } && BankStore.load().questions.count == 6, "a file that is not a bank is refused and changes nothing")
+    check(throwsError { _ = try BankStore.importBank(from: BankStore.bankURL) } && throwsError { _ = try BankStore.exportBank(to: BankStore.bankURL) }, "the live bank file itself is refused")
+    BankStore.dataDir = b.appendingPathComponent("empty")
+    let none = b.appendingPathComponent("none.marginbank")
+    check(throwsError { _ = try BankStore.exportBank(to: none) } && !FileManager.default.fileExists(atPath: none.path), "nothing to export is reported, no file left behind")
+
+    for url in [a, b, file] { try? FileManager.default.removeItem(at: url) }
+} catch {
+    check(false, "export/import threw: \(error)")
+}
+
 print("\(pass) passed, \(fail) failed")
 exit(fail == 0 ? 0 : 1)
