@@ -30,6 +30,8 @@ public struct DownloadSummary: Sendable {
     public var added: Int
     public var failed: Int
     public var total: Int
+    /// True when the run stopped because the question bank kept refusing requests.
+    public var blocked = false
 }
 
 public struct ImportSummary: Sendable, Equatable {
@@ -107,19 +109,25 @@ public enum BankStore {
     /// Performs one request and returns the body and HTTP status. Replaceable so the downloader can be tested offline.
     public typealias Transport = @Sendable (URLRequest) async throws -> (Data, Int)
 
-    /// How many questions are fetched at the same time.
-    public static let defaultParallel = 20
+    /// How many questions are fetched at the same time, and how many requests may start each second.
+    /// The question bank blocks a computer for a while (it answers 403) when questions are requested
+    /// too quickly, so the download keeps a steady, modest pace instead of going as fast as it can.
+    public static let defaultParallel = 4
+    public static var requestsPerSecond = 8.0
 
     /// Base pauses, in seconds, for retries and for backing off when the server says to slow down.
     /// Tests shorten them.
     public static var retryBaseSeconds = 0.5
-    public static var throttleBaseSeconds = 2.0
+    public static var throttleBaseSeconds = 20.0
+
+    static let refusedMessage = "The question bank is refusing requests from this computer for now (error 403). "
+        + "It does this for a while after many questions are downloaded quickly. Wait a while, then try again."
 
     /// A session of its own: the shared one allows only a handful of connections per host,
     /// which would cap the download no matter how many workers run.
     private static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
-        config.httpMaximumConnectionsPerHost = defaultParallel
+        config.httpMaximumConnectionsPerHost = 8
         config.timeoutIntervalForRequest = 60
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.httpShouldSetCookies = false
@@ -136,23 +144,81 @@ public enum BankStore {
         }
     }
 
-    /// Shared pause: when the server answers "too many requests", every worker waits, not just the one that was told.
+    /// Paces the requests and handles "slow down" answers (403, 429, 503). When one arrives, every worker
+    /// pauses, then continues at half the pace. If the server still refuses after several pauses in a row,
+    /// the run gives up for now: what was downloaded is kept and the next run continues from there.
     private actor Throttle {
+        private let maxStrikes = 4
+        private var interval: Double
+        private var nextStart = Date.distantPast
         private var resumeAt = Date.distantPast
         private var strikes = 0
+        private(set) var blocked = false
 
-        func waitIfNeeded() async {
-            let wait = min(30, resumeAt.timeIntervalSinceNow)
-            if wait > 0 { try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000)) }
+        init(perSecond: Double) {
+            interval = perSecond > 0 ? 1 / perSecond : 0
         }
 
-        func slowDown() {
-            strikes = min(strikes + 1, 5)
-            let delay = min(30, BankStore.throttleBaseSeconds * pow(2, Double(strikes - 1)))
-            resumeAt = max(resumeAt, Date().addingTimeInterval(delay))
+        /// Waits for this request's turn. False means the run has given up and no request should be made.
+        func waitTurn() async -> Bool {
+            if blocked { return false }
+            let now = Date()
+            let start = max(now, nextStart, resumeAt)
+            nextStart = start.addingTimeInterval(interval)
+            let wait = start.timeIntervalSince(now)
+            if wait > 0 { try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000)) }
+            return !blocked
+        }
+
+        /// Returns true when this call started a new pause (several workers usually hear it at once; it counts once).
+        func slowDown() -> Bool {
+            let now = Date()
+            if now < resumeAt || blocked { return false }
+            strikes += 1
+            if strikes >= maxStrikes { blocked = true; return false }
+            let delay = min(300, BankStore.throttleBaseSeconds * pow(2, Double(strikes - 1)))
+            resumeAt = now.addingTimeInterval(delay)
+            if interval > 0 { interval = min(1, interval * 2) }
+            return true
         }
 
         func recovered() { strikes = 0 }
+    }
+
+    /// Progress that can be reported from any worker.
+    private final class ProgressBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var done = 0, failed = 0, total = 0
+        private var stage = "Downloading questions"
+        private let sink: @Sendable (DownloadProgress) -> Void
+
+        init(_ sink: @escaping @Sendable (DownloadProgress) -> Void) { self.sink = sink }
+
+        func start(total: Int) { update { self.total = total } }
+        func paused() { update { self.stage = "Paused because the question bank asked to slow down; continuing shortly" } }
+
+        func finished(ok: Bool) {
+            lock.lock()
+            done += 1
+            if ok { stage = "Downloading questions" } else { failed += 1 }
+            let report = done % 10 == 0 || done == total
+            let snapshot = DownloadProgress(stage: stage, done: done, total: total, failed: failed)
+            lock.unlock()
+            if report { sink(snapshot) }
+        }
+
+        var counts: (done: Int, failed: Int) {
+            lock.lock(); defer { lock.unlock() }
+            return (done, failed)
+        }
+
+        private func update(_ change: () -> Void) {
+            lock.lock()
+            change()
+            let snapshot = DownloadProgress(stage: stage, done: done, total: total, failed: failed)
+            lock.unlock()
+            sink(snapshot)
+        }
     }
 
     private struct Todo: Sendable {
@@ -177,12 +243,12 @@ public enum BankStore {
 
     /// One question body as compact single-line JSON, or nil if it could not be fetched. Network errors and
     /// server errors are retried a couple of times; "slow down" answers pause every worker and do not count
-    /// as a failure; other client errors (a question that no longer exists) give up at once.
-    private static func fetchDetail(_ item: Todo, _ transport: Transport, _ throttle: Throttle) async -> String? {
+    /// as a failure; a question that no longer exists gives up at once.
+    private static func fetchDetail(_ item: Todo, _ transport: Transport, _ throttle: Throttle, _ box: ProgressBox) async -> String? {
         var attempts = 0
         var throttled = 0
-        while attempts < 3 && throttled < 8 {
-            await throttle.waitIfNeeded()
+        while attempts < 3 && throttled < 6 {
+            guard await throttle.waitTurn() else { return nil }
             if Task.isCancelled { return nil }
             do {
                 let req: URLRequest
@@ -202,11 +268,11 @@ public enum BankStore {
                             return s
                         }
                     }
-                } else if status == 429 || status == 503 {
+                } else if status == 403 || status == 429 || status == 503 {
                     throttled += 1
-                    await throttle.slowDown()
+                    if await throttle.slowDown() { box.paused() }
                     continue
-                } else if (400..<500).contains(status) && status != 408 {
+                } else if status == 404 || status == 410 {
                     return nil
                 }
             } catch { /* retried below */ }
@@ -225,6 +291,7 @@ public enum BankStore {
     private static func questionList(test: Int, domains: String, _ transport: Transport) async throws -> Data {
         let body: [String: Any] = ["asmtEventId": 99, "test": test, "domain": domains]
         let (data, status) = try await transport(try request(api + "/digital/get-questions", json: body))
+        if status == 403 || status == 429 { throw BankError(message: refusedMessage) }
         guard (200..<300).contains(status) else { throw BankError(message: "The question bank answered with an error (\(status)).") }
         return data
     }
@@ -267,8 +334,8 @@ public enum BankStore {
         }
 
         let total = todo.count
-        var done = 0, failed = 0
-        progress(DownloadProgress(stage: "Downloading questions", done: 0, total: total, failed: 0))
+        let box = ProgressBox(progress)
+        box.start(total: total)
         if total == 0 { return DownloadSummary(added: 0, failed: 0, total: stubs.count) }
 
         if !FileManager.default.fileExists(atPath: bankURL.path) { FileManager.default.createFile(atPath: bankURL.path, contents: nil) }
@@ -277,33 +344,29 @@ public enum BankStore {
         defer { try? handle.close() }
         try handle.seekToEnd()
 
-        let throttle = Throttle()
+        let throttle = Throttle(perSecond: requestsPerSecond)
         let workers = min(max(1, parallel), 64, total)
         try await withThrowingTaskGroup(of: (Int, String?).self) { group in
             var next = 0
             while next < workers {
                 let i = next; let item = todo[i]; next += 1
-                group.addTask { (i, await fetchDetail(item, transport, throttle)) }
+                group.addTask { (i, await fetchDetail(item, transport, throttle, box)) }
             }
             while let (i, detail) = try await group.next() {
                 if let detail {
                     let line = "{\"test\":\(todo[i].test),\"stub\":\(todo[i].stubJSON),\"detail\":\(detail)}\n"
                     try handle.write(contentsOf: Data(line.utf8))
-                } else {
-                    failed += 1
                 }
-                done += 1
-                if done % 10 == 0 || done == total {
-                    progress(DownloadProgress(stage: "Downloading questions", done: done, total: total, failed: failed))
-                }
+                box.finished(ok: detail != nil)
                 try Task.checkCancellation()
                 if next < total {
                     let j = next; let item = todo[j]; next += 1
-                    group.addTask { (j, await fetchDetail(item, transport, throttle)) }
+                    group.addTask { (j, await fetchDetail(item, transport, throttle, box)) }
                 }
             }
         }
-        return DownloadSummary(added: total - failed, failed: failed, total: stubs.count)
+        let failed = box.counts.failed
+        return DownloadSummary(added: total - failed, failed: failed, total: stubs.count, blocked: await throttle.blocked)
     }
 
     // ---- moving the bank between your own computers ----

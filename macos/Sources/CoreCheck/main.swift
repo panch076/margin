@@ -182,6 +182,7 @@ do {
     BankStore.dataDir = dir
     BankStore.retryBaseSeconds = 0.01
     BankStore.throttleBaseSeconds = 0.02
+    BankStore.requestsPerSecond = 0             // no pacing in these tests unless one asks for it
     let fake = Fake()
     let transport: BankStore.Transport = { req in fake.respond(req) }
     let first = try await BankStore.download(transport: transport)
@@ -212,6 +213,10 @@ final class LoadFake: @unchecked Sendable {
     let throttleFirst: Int
     let goneId: String?
     var inFlight = 0, maxInFlight = 0, calls = 0, goneCalls = 0, throttled = 0
+    // Answer 403 to refuseCount question requests, starting after refuseFrom successes.
+    var refuseFrom = -1, refuseCount = 0, served = 0, refused = 0
+    var refuseList = false
+    var delayMs: UInt64 = 25
 
     init(count: Int, throttleFirst: Int = 0, goneId: String? = nil) {
         self.count = count; self.throttleFirst = throttleFirst; self.goneId = goneId
@@ -224,17 +229,23 @@ final class LoadFake: @unchecked Sendable {
         let body = String(data: req.httpBody ?? Data(), encoding: .utf8) ?? ""
         if url.hasSuffix("/lookup") { return (Data("{}".utf8), 200) }
         if url.hasSuffix("/get-questions") {
+            if refuseList { return (Data(), 403) }
             if !body.contains("\"test\":1") { return (Data("[]".utf8), 200) }
             let items = (0..<count).map { #"{"questionId":"q\#($0)","external_id":"e-\#($0)","primary_class_cd":"CAS","skill_desc":"Words in Context","difficulty":"M","score_band_range_cd":4}"# }
             return (Data(("[" + items.joined(separator: ",") + "]").utf8), 200)
         }
         locked { inFlight += 1; maxInFlight = max(maxInFlight, inFlight) }
-        try? await Task.sleep(nanoseconds: 25_000_000)
+        try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
         return locked {
             inFlight -= 1
             if let goneId, body.contains("\"" + goneId + "\"") { goneCalls += 1; return (Data(), 404) }
             calls += 1
             if calls <= throttleFirst { throttled += 1; return (Data(), 429) }
+            if refuseFrom >= 0 && served >= refuseFrom {
+                refused += 1
+                if refused <= refuseCount { throttled += 1; return (Data(), 403) }
+            }
+            served += 1
             return (Data(#"{"stem":"<p>q</p>","type":"mcq","rationale":"r","answerOptions":[{"id":"1","content":"a"},{"id":"2","content":"b"},{"id":"3","content":"c"},{"id":"4","content":"d"}],"correct_answer":["A"]}"#.utf8), 200)
         }
     }
@@ -266,6 +277,58 @@ do {
     check(after.ms * 2 < before.ms && before.peak <= 6, "20 at a time is at least twice as fast as 6")
 } catch {
     check(false, "load test threw: \(error)")
+}
+
+// ---------- downloader: being refused (403) and keeping a steady pace ----------
+final class Stages: @unchecked Sendable {
+    let lock = NSLock()
+    var seen: [String] = []
+    func add(_ s: String) { lock.lock(); seen.append(s); lock.unlock() }
+}
+do {
+    let base = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("margin-403-\(UUID().uuidString)")
+
+    // Refused for a moment, then allowed again: the run pauses and still gets everything.
+    BankStore.dataDir = base.appendingPathExtension("a")
+    let brief = LoadFake(count: 60); brief.refuseFrom = 20; brief.refuseCount = 9
+    let ok = try await BankStore.download(parallel: 4, transport: { await brief.respond($0) })
+    check(ok.added == 60 && ok.failed == 0 && !ok.blocked && brief.throttled == 9, "a short refusal is waited out: added \(ok.added), failed \(ok.failed)")
+
+    // Refused for good after 25 questions: the run stops promptly, keeps what it has, and says so.
+    BankStore.dataDir = base.appendingPathExtension("b")
+    let wall = LoadFake(count: 200); wall.refuseFrom = 25; wall.refuseCount = Int.max
+    let stages = Stages()
+    let started = Date()
+    let stopped = try await BankStore.download(parallel: 4, transport: { await wall.respond($0) }, progress: { stages.add($0.stage) })
+    let took = Date().timeIntervalSince(started)
+    check(stopped.blocked && stopped.added == 25 && stopped.failed == 175 && took < 5, "a lasting refusal stops the run: added \(stopped.added), failed \(stopped.failed)")
+    check(wall.calls < 60, "it does not keep hammering a server that is refusing, calls \(wall.calls)")
+    check(stages.seen.contains { $0.hasPrefix("Paused") }, "progress says when it is pausing")
+    check(BankStore.load().questions.count == 25, "everything fetched before the refusal is kept")
+    let open = LoadFake(count: 200)
+    let resumed = try await BankStore.download(parallel: 4, transport: { await open.respond($0) })
+    check(resumed.added == 175 && !resumed.blocked && BankStore.load().questions.count == 200, "the next run continues from where it stopped")
+
+    // Refused before it starts: a clear message instead of a bare error code.
+    BankStore.dataDir = base.appendingPathExtension("c")
+    let shut = LoadFake(count: 5); shut.refuseList = true
+    var said: String?
+    do { _ = try await BankStore.download(transport: { await shut.respond($0) }) } catch { said = error.localizedDescription }
+    check(said?.contains("refusing") == true && said?.contains("403") == true, "a refused question list is explained: \(said ?? "nil")")
+
+    // Pacing: 30 questions at 60 a second cannot finish in much less than half a second.
+    BankStore.dataDir = base.appendingPathExtension("d")
+    BankStore.requestsPerSecond = 60
+    let quick = LoadFake(count: 30); quick.delayMs = 1
+    let t0 = Date()
+    let paced = try await BankStore.download(parallel: 8, transport: { await quick.respond($0) })
+    let ms = Int(Date().timeIntervalSince(t0) * 1000)
+    BankStore.requestsPerSecond = 0
+    check(paced.added == 30 && ms >= 400, "requests are spaced out: 30 at 60 per second took \(ms) ms")
+
+    for ext in ["a", "b", "c", "d"] { try? FileManager.default.removeItem(at: base.appendingPathExtension(ext)) }
+} catch {
+    check(false, "refusal test threw: \(error)")
 }
 
 // ---------- updater ----------

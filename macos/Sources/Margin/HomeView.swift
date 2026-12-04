@@ -146,7 +146,7 @@ struct HomeView: View {
         let bank = model.bank
         if model.loading { return "Loading…" }
         if bank.isEmpty {
-            return "Nothing is stored yet. Download the question bank once (about 3,800 questions, a few minutes) and everything afterwards works offline."
+            return "Nothing is stored yet. Download the question bank once (about 3,800 questions, around ten minutes) and everything afterwards works offline."
         }
         let live = bank.questions.filter { $0.live }.count
         var text = "\(bank.questions.count.formatted()) questions on this Mac: \(bank.count(.rw).formatted()) Reading and Writing, \(bank.count(.math).formatted()) Math. "

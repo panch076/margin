@@ -161,6 +161,7 @@ var big = Synthetic(60, 1);
     BankStore.DataDir = dir;
     BankStore.RetryBaseSeconds = 0.01;
     BankStore.ThrottleBaseSeconds = 0.02;
+    BankStore.RequestsPerSecond = 0;            // no pacing in these tests unless one asks for it
     var fake = new FakeBank();
     var first = await BankStore.DownloadAsync(null, CancellationToken.None, fake);
     Check(first.Added == 5 && first.Failed == 1, $"first run: added {first.Added} failed {first.Failed}");   // 7 stubs: 1 duplicate skipped, 1 fails
@@ -207,6 +208,48 @@ var big = Synthetic(60, 1);
     Console.WriteLine($"  120 questions at 25 ms each: 6 at a time {before} ms, 20 at a time {after} ms");
     Check(after * 2 < before && slow.MaxInFlight <= 6, "20 at a time is at least twice as fast as 6");
     Directory.Delete(dir + "-b", true); Directory.Delete(dir + "-c", true);
+}
+
+// ---------- downloader: being refused (403) and keeping a steady pace ----------
+{
+    var dir = Path.Combine(Path.GetTempPath(), "margin-403-" + Guid.NewGuid().ToString("N"));
+
+    // Refused for a moment, then allowed again: the run pauses and still gets everything.
+    BankStore.DataDir = dir + "-a";
+    var brief = new LoadFake { Count = 60, RefuseFrom = 20, RefuseCount = 9 };
+    var ok = await BankStore.DownloadAsync(null, CancellationToken.None, brief, parallel: 4);
+    Check(ok.Added == 60 && ok.Failed == 0 && !ok.Blocked && brief.Throttled == 9, $"a short refusal is waited out: added {ok.Added}, failed {ok.Failed}");
+
+    // Refused for good after 25 questions: the run stops promptly, keeps what it has, and says so.
+    BankStore.DataDir = dir + "-b";
+    var wall = new LoadFake { Count = 200, RefuseFrom = 25, RefuseCount = int.MaxValue };
+    var stages = new List<string>();
+    var clock = System.Diagnostics.Stopwatch.StartNew();
+    var stopped = await BankStore.DownloadAsync(new SyncProgress(p => { lock (stages) stages.Add(p.Stage); }), CancellationToken.None, wall, parallel: 4);
+    Check(stopped.Blocked && stopped.Added == 25 && stopped.Failed == 175 && clock.ElapsedMilliseconds < 5000, $"a lasting refusal stops the run: added {stopped.Added}, failed {stopped.Failed}, {clock.ElapsedMilliseconds} ms");
+    Check(wall.Calls < 60, "it does not keep hammering a server that is refusing, calls " + wall.Calls);
+    Check(stages.Any(x => x.StartsWith("Paused")), "progress says when it is pausing");
+    Check(BankStore.Load().Questions.Count == 25, "everything fetched before the refusal is kept");
+    var resumed = await BankStore.DownloadAsync(null, CancellationToken.None, new LoadFake { Count = 200 }, parallel: 4);
+    Check(resumed.Added == 175 && !resumed.Blocked && BankStore.Load().Questions.Count == 200, "the next run continues from where it stopped");
+
+    // Refused before it starts: a clear message instead of a bare error code.
+    BankStore.DataDir = dir + "-c";
+    string? said = null;
+    try { await BankStore.DownloadAsync(null, CancellationToken.None, new LoadFake { RefuseList = true }); }
+    catch (InvalidOperationException e) { said = e.Message; }
+    Check(said is not null && said.Contains("refusing") && said.Contains("403"), "a refused question list is explained");
+
+    // Pacing: 30 questions at 60 a second cannot finish in much less than half a second.
+    BankStore.DataDir = dir + "-d";
+    BankStore.RequestsPerSecond = 60;
+    clock.Restart();
+    var paced = await BankStore.DownloadAsync(null, CancellationToken.None, new LoadFake { Count = 30, DelayMs = 1 }, parallel: 8);
+    var took = clock.ElapsedMilliseconds;
+    BankStore.RequestsPerSecond = 0;
+    Check(paced.Added == 30 && took >= 400, $"requests are spaced out: 30 at 60 per second took {took} ms");
+
+    foreach (var d in new[] { "-a", "-b", "-c", "-d" }) if (Directory.Exists(dir + d)) Directory.Delete(dir + d, true);
 }
 
 // ---------- updater ----------
@@ -333,9 +376,12 @@ sealed class FakeBank : HttpMessageHandler
 
 sealed class LoadFake : HttpMessageHandler
 {
-    public int Count = 100, ThrottleFirst, MaxInFlight, GoneCalls, Throttled;
+    public int Count = 100, ThrottleFirst, MaxInFlight, GoneCalls, Throttled, DelayMs = 25;
+    public int RefuseFrom = -1, RefuseCount;      // answer 403 to RefuseCount question requests, starting after RefuseFrom successes
+    public bool RefuseList;
     public string? GoneId;
-    private int _inFlight, _calls;
+    public int Calls => _calls;
+    private int _inFlight, _calls, _served, _refused;
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct)
     {
@@ -345,6 +391,7 @@ sealed class LoadFake : HttpMessageHandler
         if (url.EndsWith("/lookup")) return Ok("{}");
         if (url.EndsWith("/get-questions"))
         {
+            if (RefuseList) return new HttpResponseMessage(HttpStatusCode.Forbidden);
             if (!body.Contains("\"test\":1")) return Ok("[]");
             var items = Enumerable.Range(0, Count).Select(i => $"{{\"questionId\":\"q{i}\",\"external_id\":\"e-{i}\",\"primary_class_cd\":\"CAS\",\"skill_desc\":\"Words in Context\",\"difficulty\":\"M\",\"score_band_range_cd\":4}}");
             return Ok("[" + string.Join(",", items) + "]");
@@ -354,9 +401,15 @@ sealed class LoadFake : HttpMessageHandler
         while (now > (peak = Volatile.Read(ref MaxInFlight)) && Interlocked.CompareExchange(ref MaxInFlight, now, peak) != peak) { }
         try
         {
-            await Task.Delay(25, ct);
+            await Task.Delay(DelayMs, ct);
             if (GoneId is not null && body.Contains("\"" + GoneId + "\"")) { Interlocked.Increment(ref GoneCalls); return new HttpResponseMessage(HttpStatusCode.NotFound); }
             if (Interlocked.Increment(ref _calls) <= ThrottleFirst) { Interlocked.Increment(ref Throttled); return new HttpResponseMessage((HttpStatusCode)429); }
+            if (RefuseFrom >= 0 && Volatile.Read(ref _served) >= RefuseFrom && Interlocked.Increment(ref _refused) <= RefuseCount)
+            {
+                Interlocked.Increment(ref Throttled);
+                return new HttpResponseMessage(HttpStatusCode.Forbidden);
+            }
+            Interlocked.Increment(ref _served);
             return Ok("""{"stem":"<p>q</p>","type":"mcq","rationale":"r","answerOptions":[{"id":"1","content":"a"},{"id":"2","content":"b"},{"id":"3","content":"c"},{"id":"4","content":"d"}],"correct_answer":["A"]}""");
         }
         finally { Interlocked.Decrement(ref _inFlight); }
@@ -380,4 +433,10 @@ sealed class UpdateFake : HttpMessageHandler
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(Payload) });
         return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
     }
+}
+
+/// Reports progress on the calling thread, so a test can read it straight after the download returns.
+sealed class SyncProgress(Action<DownloadProgress> handler) : IProgress<DownloadProgress>
+{
+    public void Report(DownloadProgress value) => handler(value);
 }

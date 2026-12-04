@@ -105,7 +105,11 @@ final class AppModel {
                 let summary = try await BankStore.download(progress: { [weak self] p in
                     Task { @MainActor in self?.report(p) }
                 })
-                if summary.added == 0 && summary.failed == 0 {
+                if summary.blocked {
+                    message = summary.added > 0 ? "Added \(summary.added.formatted()) questions, then the" : "The"
+                    message += " question bank started refusing requests (error 403). It does this for a while when questions are downloaded quickly."
+                    message += " Everything so far is kept. Wait a while, then press the button again to continue."
+                } else if summary.added == 0 && summary.failed == 0 {
                     message = "Already up to date."
                 } else {
                     message = "Added \(summary.added.formatted()) questions."

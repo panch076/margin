@@ -16,7 +16,7 @@ public sealed class Bank
 }
 
 public sealed record DownloadProgress(string Stage, int Done, int Total, int Failed);
-public sealed record DownloadSummary(int Added, int Failed, int Total);
+public sealed record DownloadSummary(int Added, int Failed, int Total, bool Blocked = false);
 public sealed record ImportSummary(int Added, int AlreadyHere, int Skipped);
 
 /// The local copy of the question bank. Raw responses are kept in bank.jsonl (one question per line),
@@ -86,38 +86,74 @@ public static class BankStore
         return ids;
     }
 
-    /// How many questions are fetched at the same time.
-    public const int DefaultParallel = 20;
+    /// How many questions are fetched at the same time, and how many requests may start each second.
+    /// The question bank blocks a computer for a while (it answers 403) when questions are requested
+    /// too quickly, so the download keeps a steady, modest pace instead of going as fast as it can.
+    public const int DefaultParallel = 4;
+    public static double RequestsPerSecond { get; set; } = 8;
 
     /// Base pauses, in seconds, for retries and for backing off when the server says to slow down.
     /// Tests shorten them.
     public static double RetryBaseSeconds { get; set; } = 0.5;
-    public static double ThrottleBaseSeconds { get; set; } = 2.0;
+    public static double ThrottleBaseSeconds { get; set; } = 20;
 
-    /// Shared pause: when the server answers "too many requests", every worker waits, not just the one that was told.
+    /// Paces the requests and handles "slow down" answers (403, 429, 503). When one arrives, every worker
+    /// pauses, then continues at half the pace. If the server still refuses after several pauses in a row,
+    /// the run gives up for now: what was downloaded is kept and the next run continues from there.
     private sealed class Throttle
     {
-        private long _resumeAt;     // Environment.TickCount64 before which no request should start
+        private const int MaxStrikes = 4;
+        private readonly object _gate = new();
+        private readonly Action? _onPause;
+        private double _intervalMs;
+        private long _nextStart, _resumeAt;
         private int _strikes;
 
-        public async Task WaitAsync(CancellationToken ct)
+        public bool Blocked { get; private set; }
+
+        public Throttle(Action? onPause)
         {
-            var wait = Interlocked.Read(ref _resumeAt) - Environment.TickCount64;
-            if (wait > 0) await Task.Delay(TimeSpan.FromMilliseconds(Math.Min(wait, 30_000)), ct);
+            _onPause = onPause;
+            _intervalMs = RequestsPerSecond > 0 ? 1000.0 / RequestsPerSecond : 0;
+        }
+
+        /// Waits for this request's turn. False means the run has given up and no request should be made.
+        public async Task<bool> WaitTurnAsync(CancellationToken ct)
+        {
+            long wait;
+            lock (_gate)
+            {
+                if (Blocked) return false;
+                var now = Environment.TickCount64;
+                var start = Math.Max(now, Math.Max(_nextStart, _resumeAt));
+                _nextStart = start + (long)_intervalMs;
+                wait = start - now;
+            }
+            if (wait > 0) await Task.Delay(TimeSpan.FromMilliseconds(wait), ct);
+            lock (_gate) return !Blocked;
         }
 
         public void SlowDown()
         {
-            var strikes = Math.Min(Interlocked.Increment(ref _strikes), 5);
-            var delayMs = (long)(Math.Min(30, ThrottleBaseSeconds * Math.Pow(2, strikes - 1)) * 1000);
-            var until = Environment.TickCount64 + delayMs;
-            long seen;
-            do { seen = Interlocked.Read(ref _resumeAt); }
-            while (until > seen && Interlocked.CompareExchange(ref _resumeAt, until, seen) != seen);
+            lock (_gate)
+            {
+                var now = Environment.TickCount64;
+                if (now < _resumeAt || Blocked) return;      // several workers usually hear it at once; count it once
+                _strikes++;
+                if (_strikes >= MaxStrikes) { Blocked = true; return; }
+                var delay = Math.Min(300, ThrottleBaseSeconds * Math.Pow(2, _strikes - 1));
+                _resumeAt = now + (long)(delay * 1000);
+                if (_intervalMs > 0) _intervalMs = Math.Min(1000, _intervalMs * 2);
+            }
+            _onPause?.Invoke();
         }
 
-        public void Recovered() => Interlocked.Exchange(ref _strikes, 0);
+        public void Recovered() { lock (_gate) _strikes = 0; }
     }
+
+    private const string RefusedMessage =
+        "The question bank is refusing requests from this computer for now (error 403). It does this for a while " +
+        "after many questions are downloaded quickly. Wait a while, then try again.";
 
     private static HttpClient CreateClient(HttpMessageHandler? handler, int parallel)
     {
@@ -172,6 +208,7 @@ public static class BankStore
         {
             using var resp = await http.PostAsJsonAsync(Api + "/digital/get-questions",
                 new { asmtEventId = 99, test, domain = domains }, ct);
+            if ((int)resp.StatusCode is 403 or 429) throw new InvalidOperationException(RefusedMessage);
             resp.EnsureSuccessStatusCode();
             var list = JsonNode.Parse(await resp.Content.ReadAsStringAsync(ct)) as JsonArray
                        ?? throw new InvalidDataException("The question list came back in an unexpected format.");
@@ -199,7 +236,12 @@ public static class BankStore
         progress?.Report(new DownloadProgress("Downloading questions", 0, total, 0));
         if (total == 0) return new DownloadSummary(0, 0, stubs.Count);
 
-        var throttle = new Throttle();
+        var stage = "Downloading questions";
+        var throttle = new Throttle(() =>
+        {
+            stage = "Paused because the question bank asked to slow down; continuing shortly";
+            progress?.Report(new DownloadProgress(stage, Volatile.Read(ref done), total, Volatile.Read(ref failed)));
+        });
         var writeLock = new SemaphoreSlim(1, 1);
         // Lines are buffered and flushed every so often. Anything lost in a crash is simply fetched again next time.
         EnsureTrailingNewline();
@@ -223,15 +265,16 @@ public static class BankStore
                 finally { writeLock.Release(); }
             }
             var d = Interlocked.Increment(ref done);
-            if (d % 10 == 0 || d == total) progress?.Report(new DownloadProgress("Downloading questions", d, total, Volatile.Read(ref failed)));
+            if (detail is not null) stage = "Downloading questions";
+            if (d % 10 == 0 || d == total) progress?.Report(new DownloadProgress(stage, d, total, Volatile.Read(ref failed)));
         });
 
-        return new DownloadSummary(total - failed, failed, stubs.Count);
+        return new DownloadSummary(total - failed, failed, stubs.Count, throttle.Blocked);
     }
 
     /// One question body, or null if it could not be fetched. Network errors and server errors are retried
-    /// a couple of times; "slow down" answers pause every worker and do not count as a failure; other
-    /// client errors (a question that no longer exists) give up at once.
+    /// a couple of times; "slow down" answers pause every worker and do not count as a failure; a question
+    /// that no longer exists gives up at once.
     private static async Task<JsonNode?> FetchWithRetry(HttpClient http, JsonObject stub, Throttle throttle, CancellationToken ct)
     {
         var ext = NonEmpty(stub["external_id"]?.ToString());
@@ -239,9 +282,9 @@ public static class BankStore
         if (ext is null && ibn is null) return null;
 
         int attempts = 0, throttled = 0;
-        while (attempts < 3 && throttled < 8)
+        while (attempts < 3 && throttled < 6)
         {
-            await throttle.WaitAsync(ct);
+            if (!await throttle.WaitTurnAsync(ct)) return null;
             try
             {
                 using var resp = ext is not null
@@ -253,13 +296,13 @@ public static class BankStore
                     var node = JsonNode.Parse(await resp.Content.ReadAsStringAsync(ct));
                     if (node is JsonObject or JsonArray) { throttle.Recovered(); return node; }
                 }
-                else if (status is 429 or 503)
+                else if (status is 403 or 429 or 503)
                 {
                     throttled++;
                     throttle.SlowDown();
                     continue;
                 }
-                else if (status is >= 400 and < 500 and not 408)
+                else if (status is 404 or 410)
                 {
                     return null;
                 }

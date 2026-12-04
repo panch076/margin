@@ -23,9 +23,13 @@ question bank by the test suite.
 
 ## First run
 
-Open **Home** and choose **Download Question Bank**. About 3,800 questions are fetched once (a few minutes) and
-stored locally; after that everything except the graphing calculator works offline. The download can be stopped
-and resumed, and running it again later only fetches questions you don't have yet.
+Open **Home** and choose **Download Question Bank**. About 3,800 questions are fetched once (around ten
+minutes) and stored locally; after that everything except the graphing calculator works offline. The download
+can be stopped and resumed, and running it again later only fetches questions you don't have yet.
+
+The download is deliberately unhurried. College Board's servers refuse a computer for a while (error 403) when
+questions are requested too quickly, so the app asks for a few at a time, pauses when told to slow down, and
+stops with a message if the refusals continue. Whatever was fetched is kept; press the button again later.
 
 ### Moving the question bank to another computer
 

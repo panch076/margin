@@ -52,7 +52,7 @@ public partial class HomePage : UserControl
         var bank = _main.Bank;
         if (bank.IsEmpty)
         {
-            BankSummary.Text = "Nothing is stored yet. Download the question bank once (about 3,800 questions, a few minutes) and everything afterwards works offline.";
+            BankSummary.Text = "Nothing is stored yet. Download the question bank once (about 3,800 questions, around ten minutes) and everything afterwards works offline.";
             DownloadButton.Content = "Download question bank";
         }
         else
@@ -104,9 +104,14 @@ public partial class HomePage : UserControl
         {
             var token = _cts.Token;
             var sum = await Task.Run(() => BankStore.DownloadAsync(progress, token));
-            message = sum.Added == 0 && sum.Failed == 0
-                ? "Already up to date."
-                : $"Added {sum.Added:N0} questions." + (sum.Failed > 0 ? $" {sum.Failed:N0} could not be fetched; run the download again to retry them." : "");
+            if (sum.Blocked)
+                message = (sum.Added > 0 ? $"Added {sum.Added:N0} questions, then the" : "The") +
+                          " question bank started refusing requests (error 403). It does this for a while when questions are downloaded quickly. " +
+                          "Everything so far is kept. Wait a while, then press the button again to continue.";
+            else if (sum.Added == 0 && sum.Failed == 0)
+                message = "Already up to date.";
+            else
+                message = $"Added {sum.Added:N0} questions." + (sum.Failed > 0 ? $" {sum.Failed:N0} could not be fetched; run the download again to retry them." : "");
         }
         catch (OperationCanceledException) { message = "Stopped. What was downloaded so far is kept; start again to continue."; }
         catch (Exception ex) { message = "The download did not finish: " + ex.Message + " What was downloaded so far is kept."; }
