@@ -133,12 +133,14 @@ public static class BankStore
             lock (_gate) return !Blocked;
         }
 
-        public void SlowDown()
+        /// `began` is when the refused request was sent. Requests that were already on their way when a pause
+        /// started belong to the same refusal, however late their answers arrive, so they are not counted again.
+        public void SlowDown(long began)
         {
             lock (_gate)
             {
                 var now = Environment.TickCount64;
-                if (now < _resumeAt || Blocked) return;      // several workers usually hear it at once; count it once
+                if (began < _resumeAt || Blocked) return;
                 _strikes++;
                 if (_strikes >= MaxStrikes) { Blocked = true; return; }
                 var delay = Math.Min(300, ThrottleBaseSeconds * Math.Pow(2, _strikes - 1));
@@ -285,6 +287,7 @@ public static class BankStore
         while (attempts < 3 && throttled < 6)
         {
             if (!await throttle.WaitTurnAsync(ct)) return null;
+            var began = Environment.TickCount64;
             try
             {
                 using var resp = ext is not null
@@ -299,7 +302,7 @@ public static class BankStore
                 else if (status is 403 or 429 or 503)
                 {
                     throttled++;
-                    throttle.SlowDown();
+                    throttle.SlowDown(began);
                     continue;
                 }
                 else if (status is 404 or 410)

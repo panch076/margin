@@ -25,7 +25,14 @@ jobs:
         shell: bash
         run: echo "version=$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' windows/Margin.App/Margin.App.csproj)" >> "$GITHUB_OUTPUT"
       - name: Test engine
-        run: dotnet run --project windows/Margin.Tests
+        shell: pwsh
+        run: |
+          dotnet run --project windows/Margin.Tests 2>&1 | Tee-Object -FilePath test.log
+          if ($LASTEXITCODE -ne 0) {
+            # Name the failing checks on the run's summary page.
+            Select-String -Path test.log -Pattern '^FAIL: ' | ForEach-Object { Write-Output "::error title=Windows engine test::$($_.Line)" }
+            exit 1
+          }
       - name: Build app
         run: >
           dotnet publish windows/Margin.App -c Release -r win-x64 --self-contained true
@@ -67,7 +74,12 @@ jobs:
           swift --version
       - name: Test engine
         working-directory: macos
-        run: swift run CoreCheck
+        run: |
+          set -o pipefail
+          if ! swift run CoreCheck 2>&1 | tee test.log; then
+            grep '^FAIL: ' test.log | while IFS= read -r line; do echo "::error title=macOS engine test::$line"; done
+            exit 1
+          fi
       - name: Build app
         working-directory: macos
         run: |

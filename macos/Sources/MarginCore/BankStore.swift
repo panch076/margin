@@ -170,10 +170,12 @@ public enum BankStore {
             return !blocked
         }
 
-        /// Returns true when this call started a new pause (several workers usually hear it at once; it counts once).
-        func slowDown() -> Bool {
+        /// Returns true when this call started a new pause. `began` is when the refused request was sent:
+        /// requests that were already on their way when a pause started belong to the same refusal, however
+        /// late their answers arrive, so they are not counted again.
+        func slowDown(began: Date) -> Bool {
             let now = Date()
-            if now < resumeAt || blocked { return false }
+            if began < resumeAt || blocked { return false }
             strikes += 1
             if strikes >= maxStrikes { blocked = true; return false }
             let delay = min(300, BankStore.throttleBaseSeconds * pow(2, Double(strikes - 1)))
@@ -250,6 +252,7 @@ public enum BankStore {
         while attempts < 3 && throttled < 6 {
             guard await throttle.waitTurn() else { return nil }
             if Task.isCancelled { return nil }
+            let began = Date()
             do {
                 let req: URLRequest
                 if let ext = item.externalId {
@@ -270,7 +273,7 @@ public enum BankStore {
                     }
                 } else if status == 403 || status == 429 || status == 503 {
                     throttled += 1
-                    if await throttle.slowDown() { box.paused() }
+                    if await throttle.slowDown(began: began) { box.paused() }
                     continue
                 } else if status == 404 || status == 410 {
                     return nil
