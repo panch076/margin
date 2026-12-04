@@ -64,8 +64,14 @@ Data lives in `%LOCALAPPDATA%\Margin`. Uninstalling keeps it unless you choose t
 Download `Margin-<version>.dmg` from [Releases](https://github.com/panch076/margin/releases), open it and drag
 Margin to Applications. It needs macOS 26 and runs on both Apple silicon and Intel Macs.
 
-The app is not signed with an Apple Developer ID, so the first launch is blocked. Open **System Settings >
-Privacy & Security**, scroll down to the message about Margin and choose **Open Anyway**.
+The app is not signed with an Apple Developer ID, so the first launch is blocked with a warning that macOS
+could not verify it is free of malware. Either open **System Settings > Privacy & Security**, scroll down to
+the message about Margin and choose **Open Anyway**, or remove the download flag in Terminal:
+
+    xattr -dr com.apple.quarantine /Applications/Margin.app
+
+That flag is what macOS puts on everything downloaded from the internet. Only clear it for a build you got from
+this repository's Releases page.
 
 To build it yourself you need Xcode 26 (or its command line tools). In `macos/`:
 
